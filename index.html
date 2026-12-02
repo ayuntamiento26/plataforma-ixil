@@ -2,7 +2,7 @@
 <html lang="es" class="h-full">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://www.gstatic.com https://cdn.jsdelivr.net https://apis.google.com https://*.firebaseio.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://server.arcgisonline.com https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://*.googleapis.com https://*.gstatic.com https://*.google.com; font-src 'self' data:; connect-src 'self' https://*.firebaseio.com wss://*.firebaseio.com https://*.googleapis.com https://*.firebaseapp.com; frame-src https://www.google.com https://maps.google.com https://*.firebaseapp.com https://*.firebaseio.com https://accounts.google.com; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://www.gstatic.com https://cdn.jsdelivr.net https://apis.google.com https://*.firebaseio.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://server.arcgisonline.com https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://*.googleapis.com https://*.gstatic.com https://*.google.com; font-src 'self' data:; connect-src 'self' https://*.firebaseio.com wss://*.firebaseio.com https://*.googleapis.com https://*.firebaseapp.com https://ipwho.is; frame-src https://www.google.com https://maps.google.com https://*.firebaseapp.com https://*.firebaseio.com https://accounts.google.com; object-src 'none'; base-uri 'none'; form-action 'none'">
 <style id="fb-guard">html{display:none!important}</style>
 <script>(function(){if(window.top===window.self){var g=document.getElementById('fb-guard');if(g)g.remove();}else{try{window.top.location=window.self.location;}catch(e){}}})();</script>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -1031,7 +1031,9 @@ const sStr = (v, n = 5000) => (v === null || v === undefined) ? '' : String(v).s
 const sNum = (v, d = 0) => { const n = Number(v); return Number.isFinite(n) ? n : d; };
 const sDate = v => /^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) ? String(v) : '';
 const sRef = v => (v === '' || v === null || v === undefined) ? '' : (okId(String(v)) ? String(v) : '');
-let ADMIN_UID = null;   // uid del administrador registrado (null = todavía no se sabe)
+let ADMIN_UID = null;   // uid del administrador principal (null = todavía no se sabe)
+let ADMINS = {};        // uids de los demás administradores (ixil/config/admins)
+const MAX_ADMINS = 4;   // principal + 3 más
 const ENUM = {   // el primer valor es el que se usa si llega uno inválido
   pins: { status: ['doubtful', 'secure', 'danger'] },
   visits: { status: ['pending', 'completed', 'rejected'] },
@@ -1064,15 +1066,17 @@ function cleanRec(c, r, key) {
   const E = ENUM[c]; if (E) for (const k of Object.keys(E)) if (!E[k].includes(o[k])) o[k] = E[k][0];
   if (c === 'users') {
     o.name = sStr(o.name, 300); o.email = sStr(o.email, 320); o.active = !!o.active; o.mustChange = !!o.mustChange;
-    // el rol de administrador solo vale para la cuenta registrada como administrador
-    o.role = (o.role === 'admin' && (!ADMIN_UID || key === ADMIN_UID)) ? 'admin' : 'brigadista';
+    // el rol de administrador solo vale para el administrador principal o para uids registrados en ixil/config/admins
+    o.role = (o.role === 'admin' && ADMIN_UID && (key === ADMIN_UID || ADMINS[key] === true)) ? 'admin' : 'brigadista';
   }
   if (c === 'notes') o.k = /^[a-z]{1,12}$/.test(o.k || '') ? o.k : 'mov';
   if (c === 'logs' || c === 'notes') {   // lugar y red del acceso: campos propios o, como respaldo, dentro del texto: [[geo:lat,lng,precision|red]]
     const tk = c === 'logs' ? 'a' : 'txt', m = /\s*\[\[geo:(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(\d+)(?:\|([^\]]*))?\]\]/.exec(o[tk] || '');
     if (m) { o[tk] = o[tk].replace(m[0], ''); o.lat = +m[1]; o.lng = +m[2]; o.acc = +m[3]; if (m[4]) o.net = m[4]; }
     if (!(Math.abs(o.lat) <= 90 && Math.abs(o.lng) <= 180)) { delete o.lat; delete o.lng; delete o.acc; }
-    if (typeof o.net === 'string') o.net = o.net.slice(0, 40); else delete o.net;
+    if (typeof o.net === 'string') o.net = o.net.slice(0, 160); else delete o.net;
+    if (typeof o.dn === 'string') o.dn = o.dn.slice(0, 80); else delete o.dn;
+    if (!(typeof o.did === 'string' && /^[a-z0-9-]{1,24}$/.test(o.did))) delete o.did;
   }
   return o;
 }
@@ -1106,6 +1110,9 @@ const PW_MSG = 'La contraseña debe tener al menos 10 caracteres, con letras y n
 let S = (() => { try { const s = JSON.parse(localStorage.getItem('ixil_v4')); if (s) return cleanState(s); } catch (e) { } return cleanState({}); })();
 let me = null, map = null, rdb = null, tab = 'map', F = 'all', charts = [];
 const isAdmin = () => me && me.role === 'admin';
+const isPrincipal = () => !!(me && ADMIN_UID && me.id === ADMIN_UID);
+const nAdm = () => 1 + Object.keys(ADMINS).filter(k => k !== ADMIN_UID).length;
+const cleanAdmins = raw => { const o = {}; if (raw && typeof raw === 'object') Object.keys(raw).forEach(k => { if (okId(k) && raw[k] === true) o[k] = true; }); return o; };
 const persist = () => localStorage.setItem('ixil_v4', JSON.stringify(S));
 const list = c => Object.values(S[c]);
 const ppl = p => { const n = Math.round(Number(p && p.peopleCount)); return n >= 1 ? n : 1; };   // integrantes de la familia
@@ -1123,9 +1130,10 @@ function put(c, r) {
   if (!rdb) return Promise.resolve();
   const ref = rdb.ref('ixil/' + c + '/' + r.id);
   return ref.set(r).catch(e => {
-    if ((c === 'logs' || c === 'notes') && (typeof r.lat === 'number' || r.net)) {   // reintento sin campos nuevos
-      const k = c === 'logs' ? 'a' : 'txt', f = { ...r }; delete f.lat; delete f.lng; delete f.acc; delete f.net;
-      if (typeof r.lat === 'number') f[k] = (r[k] || '') + ' [[geo:' + r.lat + ',' + r.lng + ',' + (r.acc || 0) + (r.net ? '|' + r.net : '') + ']]';
+    if ((c === 'logs' || c === 'notes') && (typeof r.lat === 'number' || r.net || r.dn)) {   // reintento sin campos nuevos
+      const k = c === 'logs' ? 'a' : 'txt', f = { ...r }; delete f.lat; delete f.lng; delete f.acc; delete f.net; delete f.dn; delete f.did;
+      const cmb = [r.net, r.dn].filter(Boolean).join(' · ').replace(/[\[\]|]/g, ' ').slice(0, 200);
+      if (typeof r.lat === 'number') f[k] = (r[k] || '') + ' [[geo:' + r.lat + ',' + r.lng + ',' + (r.acc || 0) + (cmb ? '|' + cmb : '') + ']]';
       return ref.set(f).catch(e2 => console.warn('No se pudo guardar en ' + c, e2 && e2.code));
     }
     console.warn('No se pudo guardar en ' + c, e && e.code);
@@ -1203,25 +1211,72 @@ function noteKind(a) {
 }
 function notice(k, txt, email, geo) { put('notes', { id: uid(), t: Date.now(), k, txt, email: email || '', open: true, uid: me ? me.id : '', ...(geo || {}) }); }
 
-// ---------- lugar y red desde donde se accede ----------
+// ---------- lugar, red y dispositivo desde donde se accede ----------
 function netLabel() {
   const c = navigator.connection || navigator.mozConnection || navigator.webkitConnection; if (!c) return '';
   const T = { wifi: 'Wi-Fi', cellular: 'Datos móviles', ethernet: 'Ethernet', bluetooth: 'Bluetooth' }, t = T[c.type] || '', e = c.effectiveType ? String(c.effectiveType).toUpperCase() : '';
   return (t + (t && e ? ' · ' : '') + e).slice(0, 40);
 }
-function getGeo() {   // devuelve { lat, lng, acc, net } (o solo { net } / null si no hay ubicación); nunca falla
-  return new Promise(res => {
-    let done = false; const net = netLabel(), ex = net ? { net } : {}, once = g => { if (!done) { done = true; res(g); } };
-    if (myLoc && Date.now() - myLoc.t < 120000) return once({ lat: +myLoc.lat.toFixed(6), lng: +myLoc.lng.toFixed(6), acc: myLoc.acc, ...ex });
-    if (!navigator.geolocation) return once(net ? ex : null);
-    setTimeout(() => once(net ? ex : null), 9000);
-    navigator.geolocation.getCurrentPosition(p => once({ lat: +p.coords.latitude.toFixed(6), lng: +p.coords.longitude.toFixed(6), acc: Math.round(p.coords.accuracy), ...ex }), () => once(net ? ex : null), { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 });
+// Identificador propio de este navegador (no es secreto): sirve para reconocer desde qué equipo entra cada cuenta
+const DEV_ID = (() => { try { let d = localStorage.getItem('ixil_dev'); if (!/^[a-z0-9]{10,24}$/.test(d || '')) { d = rnd(12).toLowerCase(); localStorage.setItem('ixil_dev', d); } return d; } catch (e) { return 'sin-id'; } })();
+function isNewDevice(u) {   // true la primera vez que esta cuenta entra desde este navegador
+  try { const k = 'ixil_seen', a = JSON.parse(localStorage.getItem(k) || '[]'); if (!Array.isArray(a)) throw 0; if (a.includes(u)) return false; a.push(u); localStorage.setItem(k, JSON.stringify(a.slice(-20))); return true; } catch (e) { return false; }
+}
+let _devP = null;
+function devInfo() {   // "Android · Samsung SM-A546E · Chrome · 412×915"
+  if (_devP) return _devP;
+  return _devP = new Promise(res => {
+    const ua = navigator.userAgent || '', ud = navigator.userAgentData;
+    const so = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Android/.test(ua) ? 'Android' : /Windows/.test(ua) ? 'Windows' : /Mac OS X/.test(ua) ? 'Mac' : /CrOS/.test(ua) ? 'ChromeOS' : /Linux/.test(ua) ? 'Linux' : 'Dispositivo';
+    const br = /Edg\//.test(ua) ? 'Edge' : /OPR\/|Opera/.test(ua) ? 'Opera' : /SamsungBrowser/.test(ua) ? 'Samsung Internet' : /Firefox\//.test(ua) ? 'Firefox' : /(Chrome|CriOS)\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Navegador';
+    let model = ''; const m = /Android[^;)]*;\s*([^;)]+?)(?:\s+Build|\))/.exec(ua); if (m && m[1].trim().length > 1) model = m[1].trim();
+    const done = mo => res([so, mo, br, screen.width + '×' + screen.height].filter(Boolean).join(' · ').replace(/[\[\]|]/g, ' ').slice(0, 80));
+    if (ud && ud.getHighEntropyValues) { const to = setTimeout(() => done(model), 1500); ud.getHighEntropyValues(['model']).then(v => { clearTimeout(to); done((v && v.model) || model); }).catch(() => { clearTimeout(to); done(model); }); }
+    else done(model);
   });
+}
+let _ipP = null;
+function ipInfo() {   // IP pública y proveedor de internet (nombre de la red). Falla en silencio.
+  if (_ipP) return _ipP;
+  if (!navigator.onLine) return Promise.resolve(null);
+  return _ipP = new Promise(res => {
+    const ac = new AbortController(), to = setTimeout(() => { ac.abort(); }, 5000), bad = () => { clearTimeout(to); _ipP = null; res(null); };
+    fetch('https://ipwho.is/?fields=success,ip,connection', { signal: ac.signal, credentials: 'omit', referrerPolicy: 'no-referrer' })
+      .then(r => r.json()).then(j => {
+        clearTimeout(to); if (!j || j.success === false) return bad();
+        const cn = j.connection || {}, ip = String(j.ip || ''), isp = String(cn.isp || cn.org || '').replace(/[^\p{L}\p{N} .,&'-]/gu, '').slice(0, 50);
+        res({ ip: /^[0-9a-fA-F:.]{3,45}$/.test(ip) ? ip : '', isp });
+      }).catch(bad);
+  });
+}
+// Mejor posición posible: escucha el GPS hasta ~15 s y se queda con la lectura más exacta (nunca usa lecturas viejas)
+function bestFix(maxMs = 15000, goodAcc = 20) {
+  return new Promise(res => {
+    if (!navigator.geolocation) return res(null);
+    let best = null, wid = null, done = false, tm = null;
+    const end = () => { if (done) return; done = true; clearTimeout(tm); try { navigator.geolocation.clearWatch(wid); } catch (e) { } res(best); };
+    tm = setTimeout(end, maxMs);
+    wid = navigator.geolocation.watchPosition(p => {
+      if (!best || p.coords.accuracy < best.coords.accuracy) best = p;
+      if (p.coords.accuracy <= goodAcc) end();
+    }, e => { if (best || (e && e.code === 1)) end(); }, { enableHighAccuracy: true, maximumAge: 0, timeout: maxMs });
+  });
+}
+async function getGeo() {   // devuelve { lat, lng, acc, net, dn, did }; nunca falla
+  const recent = myLoc && myLoc.acc <= 25 && Date.now() - myLoc.t < 20000 ? myLoc : null;
+  const [ip, dn, fix] = await Promise.all([ipInfo(), devInfo(), recent ? Promise.resolve(null) : bestFix(15000, 20)]);
+  const net = [netLabel(), ip && ip.isp, ip && ip.ip ? 'IP ' + ip.ip : ''].filter(Boolean).join(' · ').slice(0, 160);
+  const ex = { did: DEV_ID }; if (net) ex.net = net; if (dn) ex.dn = dn;
+  let q = recent;
+  if (!q && fix) q = { lat: fix.coords.latitude, lng: fix.coords.longitude, acc: fix.coords.accuracy };
+  if (!q && myLoc && Date.now() - myLoc.t < 120000) q = myLoc;
+  return q ? { lat: +q.lat.toFixed(6), lng: +q.lng.toFixed(6), acc: Math.max(1, Math.round(q.acc)), ...ex } : ex;
 }
 function geoLine(r, c) {
   const has = typeof r.lat === 'number' && typeof r.lng === 'number';
-  if (!has && !r.net) return '';
-  return `<div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">${has ? `<button type="button" onclick="showGeo('${c}','${esc(r.id)}')" class="inline-flex items-center gap-1.5 rounded-lg bg-red-50 text-red-700 font-bold px-2.5 py-1 hover:bg-red-100"><i class="fa-solid fa-location-dot"></i> Ver en mapa</button>` : ''}${r.net ? `<span class="text-stone-500"><i class="fa-solid fa-wifi"></i> ${esc(r.net)}</span>` : ''}</div>`;
+  if (!has && !r.net && !r.dn) return '';
+  const pr = has && r.acc ? `<span class="font-bold ${r.acc <= 30 ? 'text-green-700' : r.acc <= 100 ? 'text-amber-700' : 'text-red-700'}"><i class="fa-solid fa-crosshairs"></i> ±${r.acc} m</span>` : '';
+  return `<div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">${has ? `<button type="button" onclick="showGeo('${c}','${esc(r.id)}')" class="inline-flex items-center gap-1.5 rounded-lg bg-red-50 text-red-700 font-bold px-2.5 py-1 hover:bg-red-100"><i class="fa-solid fa-location-dot"></i> Ver en mapa</button>` : ''}${pr}${r.dn ? `<span class="text-stone-500"><i class="fa-solid fa-mobile-screen"></i> ${esc(r.dn)}</span>` : ''}${r.net ? `<span class="text-stone-500"><i class="fa-solid fa-wifi"></i> ${esc(r.net)}</span>` : ''}</div>`;
 }
 let geoMap = null;
 function showGeo(c, id) {
@@ -1229,7 +1284,7 @@ function showGeo(c, id) {
   if (!r || typeof r.lat !== 'number' || typeof r.lng !== 'number') return toast('Este movimiento no tiene ubicación guardada', 'info');
   const txt = c === 'logs' ? r.a : r.txt, who = c === 'logs' ? (r.name + ' · ' + r.email) : r.email, gm = 'https://www.google.com/maps?q=' + r.lat + ',' + r.lng;
   if (geoMap) { try { geoMap.remove(); } catch (e) { } geoMap = null; }
-  openModal(MH('Lugar de acceso') + `<div class="font-bold text-sm">${esc(txt)}</div><div class="text-xs text-stone-500 mb-3">${esc(who)} · ${fdt(r.t)}</div><div id="geo-map" class="bg-stone-100" style="height:260px;border-radius:1rem;overflow:hidden"></div><div class="mt-3 text-xs text-stone-600 space-y-1"><div><i class="fa-solid fa-crosshairs text-red-600"></i> ${r.lat.toFixed(6)}, ${r.lng.toFixed(6)}${r.acc ? ' · precisión ±' + r.acc + ' m' : ''}</div>${r.net ? `<div><i class="fa-solid fa-wifi text-red-600"></i> ${esc(r.net)}</div>` : ''}</div><a href="${gm}" target="_blank" rel="noopener" class="btn w-full mt-4"><i class="fa-solid fa-arrow-up-right-from-square"></i> Abrir en Google Maps</a>`);
+  openModal(MH('Lugar de acceso') + `<div class="font-bold text-sm">${esc(txt)}</div><div class="text-xs text-stone-500 mb-3">${esc(who)} · ${fdt(r.t)}</div><div id="geo-map" class="bg-stone-100" style="height:260px;border-radius:1rem;overflow:hidden"></div><div class="mt-3 text-xs text-stone-600 space-y-1"><div><i class="fa-solid fa-crosshairs text-red-600"></i> ${r.lat.toFixed(6)}, ${r.lng.toFixed(6)}${r.acc ? ' · precisión ±' + r.acc + ' m' : ''}</div>${r.net ? `<div><i class="fa-solid fa-wifi text-red-600"></i> ${esc(r.net)}</div>` : ''}${r.dn ? `<div><i class="fa-solid fa-mobile-screen text-red-600"></i> ${esc(r.dn)}${r.did ? ' · id ' + esc(r.did) : ''}</div>` : ''}</div><a href="${gm}" target="_blank" rel="noopener" class="btn w-full mt-4"><i class="fa-solid fa-arrow-up-right-from-square"></i> Abrir en Google Maps</a>`);
   setTimeout(() => {
     const el = $('geo-map'); if (!el || typeof L === 'undefined') return;
     geoMap = L.map(el, { zoomControl: true }).setView([r.lat, r.lng], r.acc > 500 ? 15 : 17);
@@ -1314,7 +1369,10 @@ async function resumeSession(user) {
   const slow = setTimeout(() => toast('Conectando con el servidor… con datos móviles puede tardar unos segundos', 'info'), 4000);
   try { const sn = await withTimeout(rdb.ref('ixil/users/' + user.uid).once('value'), 30000); prof = sn.val(); clearTimeout(slow); }
   catch (e) { clearTimeout(slow); reached = false; if (localStorage.getItem('ixil_owner') === user.uid) { prof = S.users[user.uid] || null; if (prof && prof.role === 'admin') prof = { ...prof, role: 'brigadista' }; } }   // sin conexión no se concede rol de administrador desde la copia local
-  if (reached) { try { const an = await withTimeout(rdb.ref('ixil/config/adminUid').once('value'), 15000); ADMIN_UID = an.val() || null; } catch (e) { ADMIN_UID = null; } }
+  if (reached) {
+    try { const an = await withTimeout(rdb.ref('ixil/config/adminUid').once('value'), 15000); ADMIN_UID = an.val() || null; } catch (e) { ADMIN_UID = null; }
+    try { const as = await withTimeout(rdb.ref('ixil/config/admins').once('value'), 15000); ADMINS = cleanAdmins(as.val()); } catch (e) { ADMINS = {}; }
+  }
   prof = prof ? cleanRec('users', prof, user.uid) : null;
   if (!prof) {
     if (!reached) { await loadSetupState(); renderAuth(); return toast('No se pudo validar tu cuenta. Revisa tu internet.', 'err'); }
@@ -1328,7 +1386,8 @@ async function resumeSession(user) {
   S.users[user.uid] = prof; persist(); me = prof; listen();
   if (justLoggedIn) {
     justLoggedIn = false; const who = me;   // el lugar se toma en segundo plano para no retrasar la entrada
-    getGeo().then(g => { log('Inicio de sesión', who, g); notice('login', (who.role === 'admin' ? 'Administrador ' : '') + who.name + ' inició sesión', who.email, g); });
+    const nuevo = isNewDevice(who.id);
+    getGeo().then(g => { log('Inicio de sesión' + (nuevo ? ' · primer acceso desde este dispositivo' : ''), who, g); notice(nuevo ? 'alerta' : 'login', (who.role === 'admin' ? 'Administrador ' : '') + who.name + ' inició sesión' + (nuevo ? ' desde un dispositivo nuevo' : ''), who.email, g); });
   }
   if (prof.mustChange) return mustChange();
   enter();
@@ -1371,7 +1430,14 @@ function enter() {
   document.body.classList.add(isAdmin() ? 'role-admin' : 'role-brig');
   document.querySelectorAll('[data-me]').forEach(e => e.textContent = me[e.dataset.me]); document.querySelectorAll('[data-ini]').forEach(e => e.textContent = ini(me.name));
   buildNav(); buildHeader(); go('home'); initMap(); startLocation(); badge();
+  if (isAdmin()) idleGuard();
   setInterval(touch, 30000); touch();
+}
+const IDLE_ADMIN_MS = 30 * 60 * 1000;   // el administrador se desconecta solo tras 30 min sin tocar la pantalla
+let idleOut = false;
+function idleGuard() {
+  let last = Date.now(); ['pointerdown', 'keydown', 'touchstart', 'scroll'].forEach(ev => addEventListener(ev, () => { last = Date.now(); }, { passive: true, capture: true }));
+  setInterval(() => { if (!idleOut && me && Date.now() - last > IDLE_ADMIN_MS) { idleOut = true; toast('Sesión cerrada por inactividad', 'info'); logout(); } }, 30000);
 }
 const myNav = () => NAV.filter(n => isAdmin() || !n[3]);
 function buildNav() {
@@ -1595,10 +1661,12 @@ function stopLocation() {
   if (me && !isAdmin()) { if (rdb) lastLocP = rdb.ref('ixil/locs/' + me.id).remove().catch(() => { }); else { const l = readLocs(); delete l[me.id]; localStorage.setItem('ixil_locs_v3', JSON.stringify(l)); } }
 }
 let firstFix = true;
+const T0 = Date.now();
 function onPos(p) {
+  if (myLoc && p.coords.accuracy > 150 && myLoc.acc < p.coords.accuracy && Date.now() - myLoc.t < 20000) return;   // lectura mala: se ignora
   myLoc = { lat: p.coords.latitude, lng: p.coords.longitude, acc: Math.round(p.coords.accuracy), t: Date.now() };
   if (!isAdmin()) { const rec = { name: me.name, email: me.email, ...myLoc }; if (rdb) { const r = rdb.ref('ixil/locs/' + me.id); r.set(rec); r.onDisconnect().remove(); } else { const l = readLocs(); l[me.id] = rec; localStorage.setItem('ixil_locs_v3', JSON.stringify(l)); } }
-  if (firstFix && map) { firstFix = false; if (dist(myLoc.lat, myLoc.lng, CENTER[0], CENTER[1]) < 10000) map.setView([myLoc.lat, myLoc.lng], 17); }
+  if (firstFix && map && (myLoc.acc <= 100 || Date.now() - T0 > 15000)) { firstFix = false; if (dist(myLoc.lat, myLoc.lng, CENTER[0], CENTER[1]) < 10000) map.setView([myLoc.lat, myLoc.lng], 17); }
   drawLive(); if (tab === 'map') renderLive();
 }
 const activeOps = () => Object.values(locsCache).filter(o => o && Date.now() - o.t < ONLINE_MS);
@@ -1675,7 +1743,7 @@ function renderAudit() {
 }
 function exportLogs() {
   const q = v => '"' + csvSafe(v).replace(/"/g, '""') + '"';
-  const csv = '\ufeffFecha y hora,Nombre,Correo,Acción,Latitud,Longitud,Precisión (m),Red\n' + list('logs').sort((a, b) => a.t - b.t).map(l => [q(fdt(l.t)), q(l.name), q(l.email), q(l.a), q(l.lat), q(l.lng), q(l.acc), q(l.net)].join(',')).join('\n');
+  const csv = '\ufeffFecha y hora,Nombre,Correo,Acción,Latitud,Longitud,Precisión (m),Red,Dispositivo\n' + list('logs').sort((a, b) => a.t - b.t).map(l => [q(fdt(l.t)), q(l.name), q(l.email), q(l.a), q(l.lat), q(l.lng), q(l.acc), q(l.net), q(l.dn)].join(',')).join('\n');
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = 'bitacora_ixil.csv'; a.click(); log('Exportó la bitácora');
 }
 
@@ -1684,10 +1752,15 @@ function renderUsers() {
   const us = list('users').filter(u => !u.deleted).sort((a, b) => (a.role === 'admin' ? -1 : 1) - (b.role === 'admin' ? -1 : 1) || a.name.localeCompare(b.name));
   const onl = u => u.lastSeen && Date.now() - u.lastSeen < ONLINE_MS, nOn = us.filter(onl).length, nSus = us.filter(u => !u.active).length;
   $('users').innerHTML = `<div class="flex items-center justify-between gap-3 mb-5"><div><h2 class="text-2xl font-extrabold tracking-tight">Usuarios y accesos</h2><p class="text-sm text-stone-500">${us.length} cuentas · ${nOn} en línea · ${nSus} suspendidas</p></div><button class="btn shrink-0" onclick="userForm()"><i class="fa-solid fa-user-plus"></i><span class="hidden sm:inline">Crear usuario</span></button></div>
-  <div class="grid gap-3 md:grid-cols-2">${us.map(u => { const on = onl(u); return `<div class="card card-h p-4 ${u.active ? '' : '!border-red-300 !bg-red-50/50'}"><div class="flex items-center gap-3"><div class="relative w-14 h-14 shrink-0 rounded-full ${u.role === 'admin' ? 'bg-gradient-to-br from-red-600 to-red-800 text-white' : 'bg-red-50 text-red-700'} font-extrabold text-lg flex items-center justify-center">${esc(ini(u.name))}<span class="absolute bottom-0 right-0 w-4 h-4 rounded-full border-2 border-white ${on ? 'bg-green-500' : 'bg-stone-300'}"></span></div><div class="min-w-0 flex-1"><div class="font-bold truncate">${esc(u.name)}</div><div class="text-xs text-stone-500 truncate">${esc(u.email)}</div><div class="mt-1 flex flex-wrap items-center gap-1.5"><span class="text-[11px] font-bold rounded-full px-2 py-0.5 ${u.role === 'admin' ? 'bg-red-600 text-white' : 'bg-stone-100 text-stone-700'}">${u.role === 'admin' ? 'Administrador único' : 'Brigadista'}</span>${!u.active ? '<span class="text-[11px] font-bold rounded-full px-2 py-0.5 bg-red-100 text-red-700">Suspendido</span>' : ''}</div><div class="text-xs mt-1 ${on ? 'text-green-600 font-semibold' : 'text-stone-400'}">${on ? '● En línea' : 'Visto ' + ago(u.lastSeen)}</div></div></div>${u.role === 'admin' ? '' : `<div class="grid grid-cols-3 gap-2 mt-3 text-sm font-bold"><button class="rounded-xl py-2.5 transition ${u.active ? 'bg-amber-50 hover:bg-amber-100 text-amber-800' : 'bg-green-50 hover:bg-green-100 text-green-800'}" onclick="toggleUser('${u.id}')">${u.active ? 'Suspender' : 'Activar'}</button><button class="rounded-xl py-2.5 bg-stone-100 hover:bg-stone-200 transition" onclick="resetUser('${u.id}')">Nueva clave</button><button class="rounded-xl py-2.5 bg-red-50 hover:bg-red-100 text-red-700 transition" onclick="delUser('${u.id}')">Eliminar</button></div>`}</div>`; }).join('')}</div>`;
+  <div class="grid gap-3 md:grid-cols-2">${us.map(u => { const on = onl(u); return `<div class="card card-h p-4 ${u.active ? '' : '!border-red-300 !bg-red-50/50'}"><div class="flex items-center gap-3"><div class="relative w-14 h-14 shrink-0 rounded-full ${u.role === 'admin' ? 'bg-gradient-to-br from-red-600 to-red-800 text-white' : 'bg-red-50 text-red-700'} font-extrabold text-lg flex items-center justify-center">${esc(ini(u.name))}<span class="absolute bottom-0 right-0 w-4 h-4 rounded-full border-2 border-white ${on ? 'bg-green-500' : 'bg-stone-300'}"></span></div><div class="min-w-0 flex-1"><div class="font-bold truncate">${esc(u.name)}</div><div class="text-xs text-stone-500 truncate">${esc(u.email)}</div><div class="mt-1 flex flex-wrap items-center gap-1.5"><span class="text-[11px] font-bold rounded-full px-2 py-0.5 ${u.role === 'admin' ? 'bg-red-600 text-white' : 'bg-stone-100 text-stone-700'}">${u.role === 'admin' ? (u.id === ADMIN_UID ? 'Administrador principal' : 'Administrador') : 'Brigadista'}</span>${!u.active ? '<span class="text-[11px] font-bold rounded-full px-2 py-0.5 bg-red-100 text-red-700">Suspendido</span>' : ''}</div><div class="text-xs mt-1 ${on ? 'text-green-600 font-semibold' : 'text-stone-400'}">${on ? '● En línea' : 'Visto ' + ago(u.lastSeen)}</div>${lastAccessLine(u)}</div></div>${u.role === 'admin' ? (isPrincipal() && u.id !== ADMIN_UID ? `<div class="mt-3 text-sm font-bold"><button class="w-full rounded-xl py-2.5 bg-red-50 hover:bg-red-100 text-red-700 transition" onclick="demoteAdmin('${u.id}')">Quitar como administrador</button></div>` : '') : `<div class="grid grid-cols-3 gap-2 mt-3 text-sm font-bold"><button class="rounded-xl py-2.5 transition ${u.active ? 'bg-amber-50 hover:bg-amber-100 text-amber-800' : 'bg-green-50 hover:bg-green-100 text-green-800'}" onclick="toggleUser('${u.id}')">${u.active ? 'Suspender' : 'Activar'}</button><button class="rounded-xl py-2.5 bg-stone-100 hover:bg-stone-200 transition" onclick="resetUser('${u.id}')">Nueva clave</button><button class="rounded-xl py-2.5 bg-red-50 hover:bg-red-100 text-red-700 transition" onclick="delUser('${u.id}')">Eliminar</button></div>`}</div>`; }).join('')}</div>`;
+}
+function lastAccessLine(u) {   // último inicio de sesión: dispositivo y red
+  const l = list('logs').filter(x => x.uid === u.id && /^Inicio de sesión/.test(x.a || '')).sort((a, b) => b.t - a.t)[0];
+  if (!l || !(l.dn || l.net)) return '';
+  return `<div class="text-[11px] text-stone-500 mt-1 leading-snug"><i class="fa-solid fa-mobile-screen"></i> ${esc(l.dn || '')}${l.dn && l.net ? ' · ' : ''}${esc(l.net || '')}</div>`;
 }
 function userForm() {
-  openModal(MH('Crear usuario') + `<form onsubmit="saveUser(event)" class="space-y-3"><p class="text-sm text-stone-600">Se crea como <b>brigadista</b>. Solo existe un administrador.</p><div><label class="lbl">Nombre completo</label><input id="u-n" required class="inp"></div><div><label class="lbl">Correo</label><input id="u-e" type="email" required class="inp"></div><div><label class="lbl">Clave temporal</label><input id="u-p" required minlength="8" class="inp font-mono" value="${rnd(12)}"></div><button class="btn w-full">Crear usuario</button></form>`);
+  openModal(MH('Crear usuario') + `<form onsubmit="saveUser(event)" class="space-y-3">${isPrincipal() ? `<div><label class="lbl">Tipo de cuenta</label><select id="u-r" class="inp"><option value="brigadista">Brigadista</option><option value="admin">Administrador (${nAdm()} de ${MAX_ADMINS})</option></select></div>` : '<p class="text-sm text-stone-600">Se crea como <b>brigadista</b>.</p>'}<div><label class="lbl">Nombre completo</label><input id="u-n" required class="inp"></div><div><label class="lbl">Correo</label><input id="u-e" type="email" required class="inp"></div><div><label class="lbl">Clave temporal</label><input id="u-p" required minlength="8" class="inp font-mono" value="${rnd(12)}"></div><button class="btn w-full">Crear usuario</button></form>`);
 }
 async function saveUser(e) {
   e.preventDefault();
@@ -1695,6 +1768,8 @@ async function saveUser(e) {
   if (pw.length < 8) return toast('La clave temporal debe tener al menos 8 caracteres.', 'err');
   const old = list('users').find(u => u.email === em);
   if (old && !old.deleted) return toast('Ese correo ya existe', 'err');
+  const role = isPrincipal() && $('u-r') && $('u-r').value === 'admin' ? 'admin' : 'brigadista';
+  if (role === 'admin' && nAdm() >= MAX_ADMINS) return toast('Ya hay ' + MAX_ADMINS + ' administradores (el máximo).', 'err');
   try {
     let id;
     if (old) { id = old.id; await fbAuth.sendPasswordResetEmail(em); }   // ya tuvo cuenta: se reactiva y recibe un enlace
@@ -1703,13 +1778,19 @@ async function saveUser(e) {
       await sec.auth().setPersistence(firebase.auth.Auth.Persistence.NONE);
       const cred = await sec.auth().createUserWithEmailAndPassword(em, pw); id = cred.user.uid; await sec.auth().signOut();
     }
-    const u = { id, name, email: em, role: 'brigadista', active: true, mustChange: !old, created: Date.now() };
-    put('users', u); log('Creó el usuario ' + name + ' (' + em + ')');
+    if (role === 'admin') { await rdb.ref('ixil/config/admins/' + id).set(true); ADMINS[id] = true; }   // solo el principal puede escribir aquí
+    const u = { id, name, email: em, role, active: true, mustChange: !old, created: Date.now() };
+    put('users', u); log('Creó ' + (role === 'admin' ? 'al administrador ' : 'el usuario ') + name + ' (' + em + ')');
     openModal(MH('Usuario creado') + (old
       ? `<p class="text-sm text-stone-600 mb-3">${esc(name)} ya había tenido acceso. Le enviamos un correo a <b>${esc(em)}</b> para que cree una contraseña nueva.</p>`
       : `<p class="text-sm text-stone-600 mb-3">Entrega estos datos a ${esc(name)}. Al entrar deberá elegir su propia contraseña.</p><div class="rounded-xl bg-red-50 border border-red-200 p-4 font-mono text-sm select-all mb-4">Correo: ${esc(em)}<br>Clave temporal: ${esc(pw)}</div>`)
       + `<button class="btn w-full" onclick="closeModal()">Listo</button>`); refresh();
   } catch (err) { toast(authMsg(err), 'err'); }
+}
+async function demoteAdmin(id) {
+  const u = S.users[id]; if (!isPrincipal() || !u || id === ADMIN_UID || u.role !== 'admin' || !confirm('¿Quitar el acceso de administrador a "' + u.name + '"? Seguirá como brigadista.')) return;
+  try { await rdb.ref('ixil/config/admins/' + id).remove(); } catch (e) { return toast(authMsg(e), 'err'); }
+  delete ADMINS[id]; put('users', { ...u, role: 'brigadista' }); log('Quitó el rol de administrador a ' + u.name); refresh(); toast('Listo', 'info');
 }
 function toggleUser(id) { const u = S.users[id]; if (!u || u.role === 'admin') return; put('users', { ...u, active: !u.active }); log((u.active ? 'Suspendió' : 'Reactivó') + ' el acceso de ' + u.name); refresh(); }
 async function resetUser(id) {
