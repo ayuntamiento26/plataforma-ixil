@@ -1068,6 +1068,12 @@ function cleanRec(c, r, key) {
     o.role = (o.role === 'admin' && (!ADMIN_UID || key === ADMIN_UID)) ? 'admin' : 'brigadista';
   }
   if (c === 'notes') o.k = /^[a-z]{1,12}$/.test(o.k || '') ? o.k : 'mov';
+  if (c === 'logs' || c === 'notes') {   // lugar y red del acceso: campos propios o, como respaldo, dentro del texto: [[geo:lat,lng,precision|red]]
+    const tk = c === 'logs' ? 'a' : 'txt', m = /\s*\[\[geo:(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(\d+)(?:\|([^\]]*))?\]\]/.exec(o[tk] || '');
+    if (m) { o[tk] = o[tk].replace(m[0], ''); o.lat = +m[1]; o.lng = +m[2]; o.acc = +m[3]; if (m[4]) o.net = m[4]; }
+    if (!(Math.abs(o.lat) <= 90 && Math.abs(o.lng) <= 180)) { delete o.lat; delete o.lng; delete o.acc; }
+    if (typeof o.net === 'string') o.net = o.net.slice(0, 40); else delete o.net;
+  }
   return o;
 }
 function cleanMap(c, raw) {
@@ -1114,7 +1120,16 @@ function put(c, r) {
   const cu = fbAuth && fbAuth.currentUser;
   if (cu && (c === 'logs' || c === 'notes')) { r.uid = cu.uid; if (c === 'logs' && cu.email) r.email = cu.email.toLowerCase(); }
   if (!(REMOTE_ONLY.includes(c) && !isAdmin())) { (S[c] || (S[c] = {}))[r.id] = r; persist(); }
-  return rdb ? rdb.ref('ixil/' + c + '/' + r.id).set(r).catch(e => console.warn('No se pudo guardar en ' + c, e && e.code)) : Promise.resolve();
+  if (!rdb) return Promise.resolve();
+  const ref = rdb.ref('ixil/' + c + '/' + r.id);
+  return ref.set(r).catch(e => {
+    if ((c === 'logs' || c === 'notes') && (typeof r.lat === 'number' || r.net)) {   // reintento sin campos nuevos
+      const k = c === 'logs' ? 'a' : 'txt', f = { ...r }; delete f.lat; delete f.lng; delete f.acc; delete f.net;
+      if (typeof r.lat === 'number') f[k] = (r[k] || '') + ' [[geo:' + r.lat + ',' + r.lng + ',' + (r.acc || 0) + (r.net ? '|' + r.net : '') + ']]';
+      return ref.set(f).catch(e2 => console.warn('No se pudo guardar en ' + c, e2 && e2.code));
+    }
+    console.warn('No se pudo guardar en ' + c, e && e.code);
+  });
 }
 function del(c, id) {
   delete S[c][id]; S.dels.push([c, id]); persist();
@@ -1174,8 +1189,8 @@ function badge() {
 addEventListener('online', badge); addEventListener('offline', badge);
 
 // ---------- bitácora y avisos ----------
-function log(a, who) {
-  const u = who || me || {}; lastLogP = put('logs', { id: uid(), t: Date.now(), uid: u.id || '', email: u.email || '—', name: u.name || '—', a });
+function log(a, who, geo) {
+  const u = who || me || {}; lastLogP = put('logs', { id: uid(), t: Date.now(), uid: u.id || '', email: u.email || '—', name: u.name || '—', a, ...(geo || {}) });
   // Cada movimiento de un brigadista le llega también al administrador como notificación
   if (!who && me && me.role !== 'admin' && !/^Inicio de sesión/.test(a)) notice(noteKind(a), me.name + ' · ' + a, me.email);
 }
@@ -1186,7 +1201,44 @@ function noteKind(a) {
   if (/^Cierre de sesión/.test(a)) return 'salida';
   return 'mov';
 }
-function notice(k, txt, email) { put('notes', { id: uid(), t: Date.now(), k, txt, email: email || '', open: true, uid: me ? me.id : '' }); }
+function notice(k, txt, email, geo) { put('notes', { id: uid(), t: Date.now(), k, txt, email: email || '', open: true, uid: me ? me.id : '', ...(geo || {}) }); }
+
+// ---------- lugar y red desde donde se accede ----------
+function netLabel() {
+  const c = navigator.connection || navigator.mozConnection || navigator.webkitConnection; if (!c) return '';
+  const T = { wifi: 'Wi-Fi', cellular: 'Datos móviles', ethernet: 'Ethernet', bluetooth: 'Bluetooth' }, t = T[c.type] || '', e = c.effectiveType ? String(c.effectiveType).toUpperCase() : '';
+  return (t + (t && e ? ' · ' : '') + e).slice(0, 40);
+}
+function getGeo() {   // devuelve { lat, lng, acc, net } (o solo { net } / null si no hay ubicación); nunca falla
+  return new Promise(res => {
+    let done = false; const net = netLabel(), ex = net ? { net } : {}, once = g => { if (!done) { done = true; res(g); } };
+    if (myLoc && Date.now() - myLoc.t < 120000) return once({ lat: +myLoc.lat.toFixed(6), lng: +myLoc.lng.toFixed(6), acc: myLoc.acc, ...ex });
+    if (!navigator.geolocation) return once(net ? ex : null);
+    setTimeout(() => once(net ? ex : null), 9000);
+    navigator.geolocation.getCurrentPosition(p => once({ lat: +p.coords.latitude.toFixed(6), lng: +p.coords.longitude.toFixed(6), acc: Math.round(p.coords.accuracy), ...ex }), () => once(net ? ex : null), { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 });
+  });
+}
+function geoLine(r, c) {
+  const has = typeof r.lat === 'number' && typeof r.lng === 'number';
+  if (!has && !r.net) return '';
+  return `<div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">${has ? `<button type="button" onclick="showGeo('${c}','${esc(r.id)}')" class="inline-flex items-center gap-1.5 rounded-lg bg-red-50 text-red-700 font-bold px-2.5 py-1 hover:bg-red-100"><i class="fa-solid fa-location-dot"></i> Ver en mapa</button>` : ''}${r.net ? `<span class="text-stone-500"><i class="fa-solid fa-wifi"></i> ${esc(r.net)}</span>` : ''}</div>`;
+}
+let geoMap = null;
+function showGeo(c, id) {
+  const r = (S[c] || {})[id];
+  if (!r || typeof r.lat !== 'number' || typeof r.lng !== 'number') return toast('Este movimiento no tiene ubicación guardada', 'info');
+  const txt = c === 'logs' ? r.a : r.txt, who = c === 'logs' ? (r.name + ' · ' + r.email) : r.email, gm = 'https://www.google.com/maps?q=' + r.lat + ',' + r.lng;
+  if (geoMap) { try { geoMap.remove(); } catch (e) { } geoMap = null; }
+  openModal(MH('Lugar de acceso') + `<div class="font-bold text-sm">${esc(txt)}</div><div class="text-xs text-stone-500 mb-3">${esc(who)} · ${fdt(r.t)}</div><div id="geo-map" class="bg-stone-100" style="height:260px;border-radius:1rem;overflow:hidden"></div><div class="mt-3 text-xs text-stone-600 space-y-1"><div><i class="fa-solid fa-crosshairs text-red-600"></i> ${r.lat.toFixed(6)}, ${r.lng.toFixed(6)}${r.acc ? ' · precisión ±' + r.acc + ' m' : ''}</div>${r.net ? `<div><i class="fa-solid fa-wifi text-red-600"></i> ${esc(r.net)}</div>` : ''}</div><a href="${gm}" target="_blank" rel="noopener" class="btn w-full mt-4"><i class="fa-solid fa-arrow-up-right-from-square"></i> Abrir en Google Maps</a>`);
+  setTimeout(() => {
+    const el = $('geo-map'); if (!el || typeof L === 'undefined') return;
+    geoMap = L.map(el, { zoomControl: true }).setView([r.lat, r.lng], r.acc > 500 ? 15 : 17);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap' }).addTo(geoMap);
+    if (r.acc) L.circle([r.lat, r.lng], { radius: r.acc, color: '#2563eb', weight: 1, fillOpacity: .12 }).addTo(geoMap);
+    L.marker([r.lat, r.lng], { icon: L.divIcon({ className: '', iconSize: [30, 30], iconAnchor: [15, 36], html: '<div class="pin" style="background:#dc2626"></div>' }) }).addTo(geoMap);
+    geoMap.invalidateSize();
+  }, 80);
+}
 
 // ---------- interfaz base ----------
 const toast = (m, t = 'ok') => { const e = document.createElement('div'), ic = t === 'err' ? 'fa-circle-exclamation' : t === 'info' ? 'fa-circle-info' : 'fa-circle-check'; e.className = 'fade mt-3 mx-3 pl-3.5 pr-4 py-3 rounded-2xl shadow-xl text-sm font-semibold text-white flex items-center gap-2.5 max-w-md ' + (t === 'err' ? 'bg-red-700' : t === 'info' ? 'bg-stone-800' : 'bg-green-700'); e.innerHTML = '<i class="fa-solid ' + ic + ' text-lg"></i><span></span>'; e.lastChild.textContent = m; $('toast').appendChild(e); setTimeout(() => e.remove(), 3600); };
@@ -1274,7 +1326,10 @@ async function resumeSession(user) {
   if (localStorage.getItem('ixil_owner') !== user.uid) S = { users: {}, pins: {}, visits: {}, logs: {}, notes: {}, dels: [] };   // otro usuario en este aparato: se limpia lo guardado
   localStorage.setItem('ixil_owner', user.uid);
   S.users[user.uid] = prof; persist(); me = prof; listen();
-  if (justLoggedIn) { justLoggedIn = false; log('Inicio de sesión'); if (prof.role !== 'admin') notice('login', prof.name + ' inició sesión', prof.email); }
+  if (justLoggedIn) {
+    justLoggedIn = false; const who = me;   // el lugar se toma en segundo plano para no retrasar la entrada
+    getGeo().then(g => { log('Inicio de sesión', who, g); notice('login', (who.role === 'admin' ? 'Administrador ' : '') + who.name + ' inició sesión', who.email, g); });
+  }
   if (prof.mustChange) return mustChange();
   enter();
 }
@@ -1616,11 +1671,11 @@ function renderAudit() {
   const users = [...new Set(list('logs').map(l => l.email))];
   const rows = list('logs').filter(l => AU === 'all' || l.email === AU).sort((a, b) => b.t - a.t).slice(0, 300);
   $('audit').innerHTML = `<div class="flex flex-wrap items-center gap-2 mb-5"><div class="flex-1 min-w-[200px]"><h2 class="text-2xl font-extrabold tracking-tight">Bitácora de movimientos</h2><p class="text-sm text-stone-500">${rows.length} movimientos · solo tú puedes verla</p></div><select onchange="AU=this.value;renderAudit()" class="inp !w-auto !py-2.5 text-sm"><option value="all">Todos los usuarios</option>${users.map(u => `<option ${AU === u ? 'selected' : ''}>${esc(u)}</option>`).join('')}</select><button class="btn !py-2.5" onclick="exportLogs()"><i class="fa-solid fa-file-csv"></i> Exportar</button></div>
-  <div class="card divide-y divide-stone-100 overflow-hidden">${rows.map(l => { const [ic, tint] = evIcon(l.a); return `<div class="p-3.5 flex gap-3 hover:bg-stone-50 transition"><div class="w-10 h-10 shrink-0 rounded-full flex items-center justify-center ${tint}"><i class="fa-solid ${ic}"></i></div><div class="min-w-0 flex-1"><div class="text-sm font-semibold">${esc(l.a)}</div><div class="text-xs text-stone-500 truncate">${esc(l.name)} · ${esc(l.email)}</div></div><div class="text-right shrink-0"><div class="text-xs font-bold text-red-700">${new Date(l.t).toLocaleTimeString('es-MX', { timeStyle: 'medium' })}</div><div class="text-[11px] text-stone-400">${new Date(l.t).toLocaleDateString('es-MX', { dateStyle: 'medium' })}</div></div></div>`; }).join('') || empty('fa-clock-rotate-left', 'Sin movimientos', 'Aquí aparecerá cada acción con su fecha y hora.')}</div>`;
+  <div class="card divide-y divide-stone-100 overflow-hidden">${rows.map(l => { const [ic, tint] = evIcon(l.a); return `<div class="p-3.5 flex gap-3 hover:bg-stone-50 transition"><div class="w-10 h-10 shrink-0 rounded-full flex items-center justify-center ${tint}"><i class="fa-solid ${ic}"></i></div><div class="min-w-0 flex-1"><div class="text-sm font-semibold">${esc(l.a)}</div><div class="text-xs text-stone-500 truncate">${esc(l.name)} · ${esc(l.email)}</div>${geoLine(l, 'logs')}</div><div class="text-right shrink-0"><div class="text-xs font-bold text-red-700">${new Date(l.t).toLocaleTimeString('es-MX', { timeStyle: 'medium' })}</div><div class="text-[11px] text-stone-400">${new Date(l.t).toLocaleDateString('es-MX', { dateStyle: 'medium' })}</div></div></div>`; }).join('') || empty('fa-clock-rotate-left', 'Sin movimientos', 'Aquí aparecerá cada acción con su fecha y hora.')}</div>`;
 }
 function exportLogs() {
   const q = v => '"' + csvSafe(v).replace(/"/g, '""') + '"';
-  const csv = '\ufeffFecha y hora,Nombre,Correo,Acción\n' + list('logs').sort((a, b) => a.t - b.t).map(l => [q(fdt(l.t)), q(l.name), q(l.email), q(l.a)].join(',')).join('\n');
+  const csv = '\ufeffFecha y hora,Nombre,Correo,Acción,Latitud,Longitud,Precisión (m),Red\n' + list('logs').sort((a, b) => a.t - b.t).map(l => [q(fdt(l.t)), q(l.name), q(l.email), q(l.a), q(l.lat), q(l.lng), q(l.acc), q(l.net)].join(',')).join('\n');
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = 'bitacora_ixil.csv'; a.click(); log('Exportó la bitácora');
 }
 
@@ -1671,7 +1726,7 @@ function delUser(id) {
 function renderNotes() {
   const all = list('notes').sort((a, b) => b.t - a.t), ns = all.slice(0, 150), open = all.filter(n => n.open).length,
     ic = { login: 'fa-right-to-bracket', pass: 'fa-key', alerta: 'fa-triangle-exclamation', registro: 'fa-circle-plus', edicion: 'fa-pen', visita: 'fa-calendar-check', salida: 'fa-right-from-bracket', mov: 'fa-bell' };
-  $('notes').innerHTML = `<div class="flex items-center justify-between gap-3 mb-4"><div class="min-w-0"><h2 class="text-xl font-extrabold">Notificaciones</h2><p class="text-sm text-stone-500">${open} sin atender · ${all.length} en total</p></div>${open ? '<button class="btn !py-2.5 shrink-0 text-sm" onclick="closeAllNotes()"><i class="fa-solid fa-check-double"></i> Marcar todo</button>' : ''}</div><div class="space-y-2">${ns.map(n => `<div class="bg-white rounded-2xl border ${n.open ? 'border-red-300' : 'border-stone-200 opacity-70'} p-4 flex gap-3"><div class="w-10 h-10 shrink-0 rounded-full bg-red-50 text-red-700 flex items-center justify-center"><i class="fa-solid ${ic[n.k] || 'fa-bell'}"></i></div><div class="flex-1 min-w-0"><div class="font-semibold text-sm">${esc(n.txt)}</div><div class="text-xs text-stone-500">${fdt(n.t)}</div>${n.open ? `<div class="flex gap-2 mt-2">${n.k === 'pass' ? `<button class="btn !py-2 !px-3 text-sm" onclick="passFromNote('${n.id}')">Enviar enlace de contraseña</button>` : ''}<button class="rounded-xl bg-stone-100 px-3 py-2 text-sm font-semibold" onclick="closeNote('${n.id}')">Marcar atendido</button></div>` : ''}</div></div>`).join('') || '<div class="text-center text-stone-500 py-12">Sin notificaciones.</div>'}</div>`;
+  $('notes').innerHTML = `<div class="flex items-center justify-between gap-3 mb-4"><div class="min-w-0"><h2 class="text-xl font-extrabold">Notificaciones</h2><p class="text-sm text-stone-500">${open} sin atender · ${all.length} en total</p></div>${open ? '<button class="btn !py-2.5 shrink-0 text-sm" onclick="closeAllNotes()"><i class="fa-solid fa-check-double"></i> Marcar todo</button>' : ''}</div><div class="space-y-2">${ns.map(n => `<div class="bg-white rounded-2xl border ${n.open ? 'border-red-300' : 'border-stone-200 opacity-70'} p-4 flex gap-3"><div class="w-10 h-10 shrink-0 rounded-full bg-red-50 text-red-700 flex items-center justify-center"><i class="fa-solid ${ic[n.k] || 'fa-bell'}"></i></div><div class="flex-1 min-w-0"><div class="font-semibold text-sm">${esc(n.txt)}</div><div class="text-xs text-stone-500">${fdt(n.t)}</div>${geoLine(n, 'notes')}${n.open ? `<div class="flex gap-2 mt-2">${n.k === 'pass' ? `<button class="btn !py-2 !px-3 text-sm" onclick="passFromNote('${n.id}')">Enviar enlace de contraseña</button>` : ''}<button class="rounded-xl bg-stone-100 px-3 py-2 text-sm font-semibold" onclick="closeNote('${n.id}')">Marcar atendido</button></div>` : ''}</div></div>`).join('') || '<div class="text-center text-stone-500 py-12">Sin notificaciones.</div>'}</div>`;
 }
 function closeAllNotes() { list('notes').filter(n => n.open).forEach(n => put('notes', { ...n, open: false })); refresh(); }
 function closeNote(id) { const n = S.notes[id]; if (n) { put('notes', { ...n, open: false }); refresh(); } }
